@@ -1,0 +1,222 @@
+-- ============================================================
+-- VDM-SL Specification: Complaint Management System (CMS)
+-- Tool: Overture (VDMTools)
+-- ============================================================
+
+module CMS
+
+  -- --------------------------------------------------------
+  -- Type Definitions
+  -- --------------------------------------------------------
+
+  TicketId   = nat1;
+  UserId     = nat1;
+  AgentId    = nat1;
+  NoteStr    = seq1 of char;
+
+  Status = <OPEN> | <ASSIGNED> | <IN_PROGRESS> |
+           <RESOLVED> | <CLOSED> | <REJECTED> | <REOPENED>;
+
+  Priority = <LOW> | <MEDIUM> | <HIGH> | <CRITICAL>;
+
+
+
+
+
+  Ticket ::
+      mk_Ticket(
+        id         : TicketId,
+        owner      : UserId,
+        status     : Status,
+        priority   : Priority,
+        agent      : [AgentId],
+        note       : [NoteStr]
+      );
+
+  -- --------------------------------------------------------
+  -- State Definition
+  -- --------------------------------------------------------
+
+  state CMSState of
+    tickets       : map TicketId to Ticket
+    users         : set of UserId
+    agents        : set of AgentId
+    agent_load    : map AgentId to nat
+  inv mk_CMSState(tickets, users, agents, agent_load) ==
+    -- INV-1: All ticket owners are registered users
+    (forall tid in set dom tickets &
+      tickets(tid).owner in set users) and
+    -- INV-2: Assigned/InProgress tickets must have an agent
+    (forall tid in set dom tickets &
+      (tickets(tid).status in set {<ASSIGNED>, <IN_PROGRESS>} =>
+       tickets(tid).agent <> nil)) and
+    -- INV-3: Agent load must not exceed 10
+    (forall aid in set dom agent_load &
+      agent_load(aid) <= 10) and
+    -- INV-4: Agent load matches actual assigned tickets
+    (forall aid in set agents &
+      agent_load(aid) =
+        card {tid | tid in set dom tickets &
+              tickets(tid).agent = aid and
+              tickets(tid).status in set {<ASSIGNED>, <IN_PROGRESS>}}) and
+    -- INV-5: RESOLVED/CLOSED tickets must have a note
+    (forall tid in set dom tickets &
+      (tickets(tid).status in set {<RESOLVED>, <CLOSED>} =>
+       tickets(tid).note <> nil))
+  init s == s = mk_CMSState({|->}, {}, {}, {|->})
+  end
+
+  -- --------------------------------------------------------
+  -- Helper: Count user OPEN tickets
+  -- --------------------------------------------------------
+
+  functions
+    countOpenTickets: map TicketId to Ticket * UserId -> nat
+    countOpenTickets(tmap, uid) ==
+      card {tid | tid in set dom tmap &
+            tmap(tid).owner = uid and
+            tmap(tid).status = <OPEN>};
+
+  -- --------------------------------------------------------
+  -- Operation 1: SubmitTicket
+  -- --------------------------------------------------------
+
+  operations
+    SubmitTicket(uid: UserId, tid: TicketId, p: Priority)
+    ext wr tickets : map TicketId to Ticket
+        rd users   : set of UserId
+    pre
+      -- PRE-1: User must be registered
+      uid in set users and
+      -- PRE-2: Ticket ID must be fresh
+      tid not in set dom tickets and
+      -- PRE-3: User must not have 5 or more OPEN tickets
+      countOpenTickets(tickets, uid) < 5
+    post
+      -- POST-1: New ticket added with OPEN status
+      tickets = tickets~ munion
+        {tid |-> mk_Ticket(tid, uid, <OPEN>, p, nil, nil)} and
+      -- POST-2: No other tickets are modified
+      forall other in set dom tickets~ &
+        tickets(other) = tickets~(other);
+
+  -- --------------------------------------------------------
+  -- Operation 2: AssignTicket
+  -- --------------------------------------------------------
+
+    AssignTicket(tid: TicketId, aid: AgentId)
+    ext wr tickets    : map TicketId to Ticket
+        wr agent_load : map AgentId to nat
+        rd agents     : set of AgentId
+    pre
+      -- PRE-1: Ticket must exist and be OPEN
+      tid in set dom tickets and
+      tickets(tid).status = <OPEN> and
+      -- PRE-2: Agent must exist
+      aid in set agents and
+      -- PRE-3: Agent must not be overloaded
+      aid in set dom agent_load and
+      agent_load(aid) < 10
+    post
+      -- POST-1: Ticket is now ASSIGNED with agent
+      tickets(tid).status = <ASSIGNED> and
+      tickets(tid).agent = aid and
+      -- POST-2: Agent load incremented
+      agent_load(aid) = agent_load~(aid) + 1 and
+      -- POST-3: All other tickets unchanged
+      forall other in set dom tickets~ \ {tid} &
+        tickets(other) = tickets~(other);
+
+  -- --------------------------------------------------------
+  -- Operation 3: StartProgress
+  -- --------------------------------------------------------
+
+    StartProgress(tid: TicketId, aid: AgentId)
+    ext wr tickets : map TicketId to Ticket
+    pre
+      tid in set dom tickets and
+      tickets(tid).status = <ASSIGNED> and
+      tickets(tid).agent = aid
+    post
+      tickets(tid).status = <IN_PROGRESS> and
+      tickets(tid).agent = aid and
+      forall other in set dom tickets~ \ {tid} &
+        tickets(other) = tickets~(other);
+
+  -- --------------------------------------------------------
+  -- Operation 4: ResolveTicket
+  -- --------------------------------------------------------
+
+    ResolveTicket(tid: TicketId, aid: AgentId, note: NoteStr)
+    ext wr tickets    : map TicketId to Ticket
+        wr agent_load : map AgentId to nat
+    pre
+      -- PRE-1: Ticket must be IN_PROGRESS and assigned to aid
+      tid in set dom tickets and
+      tickets(tid).status = <IN_PROGRESS> and
+      tickets(tid).agent = aid and
+      -- PRE-2: Note must be non-empty (at least 10 chars)
+      len note >= 10
+    post
+      -- POST-1: Ticket status changed to RESOLVED, note attached
+      tickets(tid).status = <RESOLVED> and
+      tickets(tid).note = note and
+      tickets(tid).agent = nil and
+      -- POST-2: Agent load decremented
+      agent_load(aid) = agent_load~(aid) - 1 and
+      forall other in set dom tickets~ \ {tid} &
+        tickets(other) = tickets~(other);
+
+  -- --------------------------------------------------------
+  -- Operation 5: CloseTicket
+  -- --------------------------------------------------------
+
+    CloseTicket(tid: TicketId, uid: UserId)
+    ext wr tickets : map TicketId to Ticket
+    pre
+      tid in set dom tickets and
+      tickets(tid).status = <RESOLVED> and
+      tickets(tid).owner = uid
+    post
+      tickets(tid).status = <CLOSED> and
+      forall other in set dom tickets~ \ {tid} &
+        tickets(other) = tickets~(other);
+
+  -- --------------------------------------------------------
+  -- Operation 6: RejectTicket
+  -- --------------------------------------------------------
+
+    RejectTicket(tid: TicketId, aid: AgentId, reason: NoteStr)
+    ext wr tickets    : map TicketId to Ticket
+        wr agent_load : map AgentId to nat
+    pre
+      tid in set dom tickets and
+      tickets(tid).status in set {<ASSIGNED>, <IN_PROGRESS>} and
+      tickets(tid).agent = aid and
+      len reason >= 5
+    post
+      tickets(tid).status = <REJECTED> and
+      tickets(tid).note = reason and
+      tickets(tid).agent = nil and
+      agent_load(aid) = agent_load~(aid) - 1 and
+      forall other in set dom tickets~ \ {tid} &
+        tickets(other) = tickets~(other);
+
+  -- --------------------------------------------------------
+  -- Operation 7: ReopenTicket
+  -- --------------------------------------------------------
+
+    ReopenTicket(tid: TicketId, uid: UserId)
+    ext wr tickets : map TicketId to Ticket
+    pre
+      tid in set dom tickets and
+      tickets(tid).status = <RESOLVED> and
+      tickets(tid).owner = uid
+    post
+      tickets(tid).status = <REOPENED> and
+      tickets(tid).note = nil and
+      tickets(tid).agent = nil and
+      forall other in set dom tickets~ \ {tid} &
+        tickets(other) = tickets~(other);
+
+end CMS
